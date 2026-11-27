@@ -12,11 +12,14 @@ import (
 // QuotaRepository implements domain.QuotaRepository backed by SQLite.
 type QuotaRepository struct {
 	db *DB
+	// activeFile, when set, is rewritten after every change to stored quota, since it carries
+	// the active accounts' buckets (see publishActiveState). Empty for an in-memory database.
+	activeFile string
 }
 
 // NewQuotaRepository creates a new SQLite QuotaRepository.
 func NewQuotaRepository(db *DB) *QuotaRepository {
-	return &QuotaRepository{db: db}
+	return &QuotaRepository{db: db, activeFile: activeStatePath(db)}
 }
 
 // UpsertBuckets inserts or updates quota buckets atomically.
@@ -34,7 +37,11 @@ func (r *QuotaRepository) UpsertBuckets(ctx context.Context, buckets []*domain.Q
 	if err := upsertBucketsTx(ctx, tx, buckets); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	publishActiveState(ctx, r.db, r.activeFile)
+	return nil
 }
 
 // upsertBucketsTx upserts the buckets inside an existing transaction. The
@@ -101,7 +108,11 @@ func (r *QuotaRepository) ReplaceBuckets(ctx context.Context, accountID string, 
 	if err := upsertBucketsTx(ctx, tx, buckets); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	publishActiveState(ctx, r.db, r.activeFile)
+	return nil
 }
 
 // GetByAccountID retrieves all quota buckets for a specific account.
@@ -161,6 +172,7 @@ func (r *QuotaRepository) DeleteByAccountID(ctx context.Context, accountID strin
 	if err != nil {
 		return fmt.Errorf("failed to delete quota buckets: %w", err)
 	}
+	publishActiveState(ctx, r.db, r.activeFile)
 	return nil
 }
 

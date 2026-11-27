@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -41,11 +40,8 @@ const bucketCategoryPredicate = `
 // For a database on disk it also writes the active-state file once, so the file exists and
 // is current from the moment a switcher process starts.
 func NewAccountRepository(db *DB) *AccountRepository {
-	r := &AccountRepository{db: db}
-	if db != nil && db.path != "" {
-		r.activeFile = filepath.Join(filepath.Dir(db.path), ActiveStateFileName)
-		r.publishActiveState(context.Background())
-	}
+	r := &AccountRepository{db: db, activeFile: activeStatePath(db)}
+	r.publishActiveState(context.Background())
 	return r
 }
 

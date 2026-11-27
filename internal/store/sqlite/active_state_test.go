@@ -14,10 +14,19 @@ import (
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/store/sqlite"
 )
 
+type activeBucket struct {
+	BucketID          string  `json:"bucket_id"`
+	DisplayName       string  `json:"display_name"`
+	Window            string  `json:"window"`
+	RemainingFraction float64 `json:"remaining_fraction"`
+	ResetTime         string  `json:"reset_time"`
+}
+
 type activeFile struct {
-	Global     string            `json:"global"`
-	Categories map[string]string `json:"categories"`
-	UpdatedAt  string            `json:"updated_at"`
+	Global     string                    `json:"global"`
+	Categories map[string]string         `json:"categories"`
+	Quota      map[string][]activeBucket `json:"quota"`
+	UpdatedAt  string                    `json:"updated_at"`
 }
 
 func openActiveStore(t *testing.T) (string, *sqlite.DB, *sqlite.AccountRepository) {
@@ -175,5 +184,58 @@ func TestActiveState_ConcurrentSwitchesEndOnTheLatest(t *testing.T) {
 	}
 	if st := readActive(t, path); st.Categories["gemini"] != got.Email {
 		t.Fatalf("file says %q, database says %q", st.Categories["gemini"], got.Email)
+	}
+}
+
+func bucket(account, id, name string, window domain.QuotaWindow, remaining float64, reset time.Time) *domain.QuotaBucket {
+	return &domain.QuotaBucket{AccountID: account, BucketID: id, DisplayName: name, Window: window,
+		RemainingFraction: remaining, ResetTime: reset, UpdatedAt: time.Now()}
+}
+
+func TestActiveState_CarriesQuotaOfActiveAccountsOnly(t *testing.T) {
+	path, db, repo := openActiveStore(t)
+	ctx := context.Background()
+	quota := sqlite.NewQuotaRepository(db)
+	addAccount(t, repo, "a", "alpha@gmail.com", true)
+	addAccount(t, repo, "b", "beta@gmail.com", false)
+	addAccount(t, repo, "c", "idle@gmail.com", false)
+	if err := repo.SetActiveForCategory(ctx, domain.CategoryClaudeGPT, "b"); err != nil {
+		t.Fatal(err)
+	}
+	reset := time.Date(2026, 12, 4, 1, 15, 0, 0, time.UTC)
+	if err := quota.UpsertBuckets(ctx, []*domain.QuotaBucket{
+		bucket("a", "gemini-weekly", "Gemini (weekly)", domain.QuotaWindowWeekly, 0.95, reset),
+		bucket("b", "3p-weekly", "Claude and GPT (weekly)", domain.QuotaWindowWeekly, 0.40, reset),
+		bucket("c", "gemini-weekly", "Gemini (weekly)", domain.QuotaWindowWeekly, 0.10, reset),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st := readActive(t, path)
+	if _, ok := st.Quota["idle@gmail.com"]; ok {
+		t.Fatalf("an account serving nothing is in the file: %+v", st.Quota)
+	}
+	b := st.Quota["beta@gmail.com"]
+	if len(b) != 1 || b[0].BucketID != "3p-weekly" || b[0].RemainingFraction != 0.40 ||
+		b[0].ResetTime != "2026-12-04T01:15:00Z" || b[0].Window != "WEEKLY" {
+		t.Fatalf("beta buckets: %+v", b)
+	}
+	if a := st.Quota["alpha@gmail.com"]; len(a) != 1 || a[0].RemainingFraction != 0.95 {
+		t.Fatalf("alpha buckets: %+v", a)
+	}
+
+	// A quota refresh (the poller's ReplaceBuckets) and a delete both rewrite the file.
+	if err := quota.ReplaceBuckets(ctx, "b", []*domain.QuotaBucket{
+		bucket("b", "3p-weekly", "Claude and GPT (weekly)", domain.QuotaWindowWeekly, 0.05, reset),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if b := readActive(t, path).Quota["beta@gmail.com"]; len(b) != 1 || b[0].RemainingFraction != 0.05 {
+		t.Fatalf("after replace: %+v", b)
+	}
+	if err := quota.DeleteByAccountID(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readActive(t, path).Quota["beta@gmail.com"]; ok {
+		t.Fatal("deleted buckets still in the file")
 	}
 }
