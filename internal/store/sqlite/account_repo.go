@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,6 +16,9 @@ import (
 // AccountRepository implements domain.AccountRepository backed by SQLite.
 type AccountRepository struct {
 	db *DB
+	// activeFile, when set, is rewritten after every change to the active accounts
+	// (see publishActiveState). Empty for an in-memory database.
+	activeFile string
 }
 
 // bucketCategoryPredicate matches quota_buckets rows (alias qb) belonging to a
@@ -34,8 +38,24 @@ const bucketCategoryPredicate = `
 `
 
 // NewAccountRepository creates a new SQLite AccountRepository.
+// For a database on disk it also writes the active-state file once, so the file exists and
+// is current from the moment a switcher process starts.
 func NewAccountRepository(db *DB) *AccountRepository {
-	return &AccountRepository{db: db}
+	r := &AccountRepository{db: db}
+	if db != nil && db.path != "" {
+		r.activeFile = filepath.Join(filepath.Dir(db.path), ActiveStateFileName)
+		r.publishActiveState(context.Background())
+	}
+	return r
+}
+
+// commitAndPublish commits tx and, on success, rewrites the active-state file.
+func (r *AccountRepository) commitAndPublish(ctx context.Context, tx *sql.Tx) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	r.publishActiveState(ctx)
+	return nil
 }
 
 // Create inserts a new account record into SQLite.
@@ -98,7 +118,7 @@ func (r *AccountRepository) Create(ctx context.Context, acc *domain.Account) err
 		}
 	}
 
-	return tx.Commit()
+	return r.commitAndPublish(ctx, tx)
 }
 
 // GetByID retrieves an account by ID.
@@ -201,7 +221,7 @@ func (r *AccountRepository) SetActive(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to update active_category_accounts: %w", err)
 	}
 
-	return tx.Commit()
+	return r.commitAndPublish(ctx, tx)
 }
 
 // UpdateStatus modifies the operational status of an account.
@@ -281,6 +301,7 @@ func (r *AccountRepository) Delete(ctx context.Context, id string) error {
 		return domain.ErrAccountNotFound
 	}
 
+	r.publishActiveState(ctx) // the deleted account may have been active
 	return nil
 }
 
@@ -341,10 +362,14 @@ func (r *AccountRepository) GetActiveForCategory(ctx context.Context, category d
 	if errors.Is(err, domain.ErrAccountNotFound) {
 		globalActive, gErr := r.GetActive(ctx)
 		if gErr == nil && globalActive != nil {
-			_, _ = r.db.ExecContext(ctx, `
+			if res, iErr := r.db.ExecContext(ctx, `
 				INSERT OR IGNORE INTO active_category_accounts (category, account_id)
 				VALUES (?, ?)
-			`, catStr, globalActive.ID)
+			`, catStr, globalActive.ID); iErr == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					r.publishActiveState(ctx)
+				}
+			}
 			return globalActive, nil
 		}
 		return nil, domain.ErrNoActiveAccount
@@ -417,7 +442,7 @@ func (r *AccountRepository) SetActiveForCategory(ctx context.Context, category d
 		return fmt.Errorf("failed to activate target account %s: %w", accountID, err)
 	}
 
-	return tx.Commit()
+	return r.commitAndPublish(ctx, tx)
 }
 
 // GetNextAvailableForCategory selects the next eligible account for a model category,

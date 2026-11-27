@@ -15,6 +15,9 @@ import (
 // DB wraps the standard *sql.DB connection pool with SQLite-specific configurations.
 type DB struct {
 	*sql.DB
+	// path is the database file, empty for an in-memory database. The active-state file
+	// (ActiveStateFileName) is written next to it.
+	path string
 }
 
 // BuildDSN constructs an optimized SQLite DSN URI with WAL mode, busy timeout, and immediate locking.
@@ -57,6 +60,9 @@ func Open(dbPath string) (*DB, error) {
 	}
 
 	db := &DB{DB: rawDB}
+	if !isMemoryPath(dbPath) {
+		db.path = dbPath
+	}
 
 	// Run migrations automatically
 	if err := Migrate(db); err != nil {
